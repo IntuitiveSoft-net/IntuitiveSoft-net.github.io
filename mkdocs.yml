@@ -1,0 +1,34 @@
+site_name: IntuitiveSoft
+site_url: https://intuitivesoft-net.github.io/
+site_description: Technical papers and documentation from IntuitiveSoft
+repo_url: https://github.com/IntuitiveSoft-net/IntuitiveSoft-net.github.io
+edit_uri: edit/main/docs/
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      toggle: { icon: material/brightness-7, name: Switch to dark mode }
+    - scheme: slate
+      primary: indigo
+      toggle: { icon: material/brightness-4, name: Switch to light mode }
+nav:
+  - Home: index.md
+  - Papers: papers/index.md
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc: { permalink: true }
+  - pymdownx.superfences
+  - pymdownx.highlight
+plugins:
+  - search

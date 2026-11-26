@@ -1,0 +1,979 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Grid, Blocks, Warps and SMs — Student Edition</title>
+<style>
+  :root { --ink:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --blue:#0a66c2; --green:#2e8b57; --orange:#d9822b; --red:#c0392b; --purple:#6f42c1; --bg:#f5f5f7; }
+  * { box-sizing:border-box; }
+  body { font-family:-apple-system,"Helvetica Neue",Arial,sans-serif; color:var(--ink); line-height:1.55; max-width:900px; margin:40px auto; padding:0 28px; font-size:15.5px; }
+  h1 { font-size:30px; line-height:1.2; margin:0 0 6px; }
+  .subtitle { color:var(--muted); font-size:17px; margin-bottom:24px; }
+  h2 { font-size:21px; margin-top:42px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size:16.5px; margin-top:26px; }
+  .abstract { background:var(--bg); border-left:4px solid var(--blue); padding:14px 18px; border-radius:6px; }
+  table { border-collapse:collapse; width:100%; margin:14px 0; font-size:14px; }
+  th, td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; }
+  th { background:var(--bg); }
+  td.num, th.num { text-align:right; white-space:nowrap; }
+  code { font-family:"SF Mono",Menlo,Consolas,monospace; font-size:13px; background:var(--bg); padding:1px 4px; border-radius:3px; }
+  pre { background:#1e1e24; color:#e8e8ee; padding:14px 16px; border-radius:8px; overflow-x:auto; font-size:12.5px; line-height:1.45; }
+  pre code { background:none; padding:0; color:inherit; }
+  .c { color:#8fbf7f; }
+  figure { margin:22px 0; text-align:center; }
+  figure svg { max-width:100%; height:auto; }
+  figcaption { color:var(--muted); font-size:13.5px; margin-top:6px; }
+  .note { background:#fff8e6; border-left:4px solid var(--orange); padding:10px 14px; border-radius:6px; font-size:14px; }
+  .key { background:#eef6ff; border-left:4px solid var(--blue); padding:10px 14px; border-radius:6px; }
+  ol li, ul li { margin:4px 0; }
+  .plain { background:#effaf3; border-left:4px solid var(--green); padding:10px 14px; border-radius:6px; margin:14px 0; }
+  .plain::before { content:"In plain words"; display:block; font-weight:700; color:var(--green); font-size:12.5px; text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }
+  .remember { background:#f3effc; border-left:4px solid var(--purple); padding:10px 14px; border-radius:6px; margin:14px 0; }
+  .remember::before { content:"Remember"; display:block; font-weight:700; color:var(--purple); font-size:12.5px; text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }
+  .howto { border:1px dashed var(--line); padding:10px 14px; border-radius:6px; font-size:14.5px; }
+  .toc { columns:2; font-size:14px; }
+  svg text { font-family:-apple-system,"Helvetica Neue",Arial,sans-serif; }
+  @media print { body { margin:0 auto; } h2 { page-break-after:avoid; } figure, pre, table { page-break-inside:avoid; } }
+</style>
+</head>
+<body>
+
+<h1>Grid, Blocks, Warps and SMs</h1>
+<div class="subtitle">How a GPU runs AlexNet's first convolution on a GTX 580 — a white paper on GPU architecture and parallel computing (student edition)</div>
+
+<div class="abstract">
+<strong>Abstract.</strong> AlexNet (2012) was trained on two NVIDIA GTX 580 GPUs. Its first layer, Conv1, produces about 18.6 million independent numbers per GPU for every batch of 128 images. This paper follows that one layer through the CUDA programming model, from grid to blocks, warps and threads, and onto the hardware, from GPU to streaming multiprocessors (SMs), warp schedulers and cores. It explains why the work is split this way, what really runs in parallel, why threads must sometimes wait for each other with <code>__syncthreads()</code>, and how the GPU keeps its 512 cores busy by interleaving thousands of warps. The ideas carry over directly to modern GPUs, where only the numbers have grown.
+</div>
+
+<div class="howto"><strong>How to read this paper.</strong> No prior GPU knowledge is needed. Section 0 introduces the five ideas everything else builds on. Each section then opens with an <em>In plain words</em> box that gives the idea through an everyday analogy, follows with the details, and ends with a <em>Remember</em> box. Section 2.1 follows one single output value all the way through the machine, with real numbers. Section 12 has practice questions with answers. Technical terms are collected in the glossary (section 14.2).</div>
+
+<h3>Contents</h3>
+<ol class="toc" start="0">
+  <li>Five ideas you need first</li>
+  <li>The workload and the machine</li>
+  <li>The four-level decomposition</li>
+  <li>Why decompose the work this way</li>
+  <li>What actually runs in parallel</li>
+  <li>A first kernel: one thread per output</li>
+  <li>Sharing data: blocks, shared memory and <code>__syncthreads()</code></li>
+  <li>Keeping the cores busy: latency hiding and interleaving</li>
+  <li>Occupancy: what limits the number of warps</li>
+  <li>Compute or memory bound? The roofline view</li>
+  <li>Other things worth knowing</li>
+  <li>Common misconceptions</li>
+  <li>Check your understanding</li>
+  <li>Key takeaways</li>
+  <li>Appendix: numbers and glossary</li>
+</ol>
+
+
+<!-- ============================================================ -->
+<h2>0. Five ideas you need first</h2>
+
+<h3>0.1 CPU versus GPU</h3>
+<div class="plain">A CPU is like a small team of expert chefs: each one can cook any complicated recipe quickly, adapting as they go. A GPU is like a huge kitchen of 512 line cooks who all follow the same simple instruction at the same time: "chop", "stir", "add salt". Each cook is slower and less clever than a chef, but when you need 18 million identical dishes, the big kitchen wins by far.</div>
+<p>A 2012 desktop CPU had 4–8 powerful cores, built to finish <em>one</em> task as fast as possible: large caches, branch prediction, out-of-order execution. The GTX 580 has 512 simple cores, built to finish <em>a huge number</em> of identical small tasks per second. Neural networks are exactly that kind of work.</p>
+
+<h3>0.2 What Conv1 computes</h3>
+<p>A convolution slides a small <strong>filter</strong> (a grid of learned weights) over the image. At each position, it multiplies each pixel under the filter by the matching weight and adds everything up. The result is <strong>one output number</strong>, which says how strongly that patch of the image matches the pattern the filter has learned, for example an edge or a colour blob.</p>
+
+<figure>
+<svg viewBox="0 0 860 300" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar0" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1d1d1f"/></marker></defs>
+  <!-- input channels -->
+  <rect x="60" y="40" width="190" height="190" fill="#dbeafe" stroke="#0a66c2"/>
+  <rect x="48" y="52" width="190" height="190" fill="#dcfce7" stroke="#2e8b57"/>
+  <rect x="36" y="64" width="190" height="190" fill="#fee2e2" stroke="#c0392b"/>
+  <text x="131" y="30" text-anchor="middle" font-size="12.5" font-weight="600">Input image: 227 × 227 pixels × 3 colours</text>
+  <rect x="36" y="64" width="44" height="44" fill="#d9822b" fill-opacity="0.35" stroke="#d9822b" stroke-width="2.5"/>
+  <rect x="54" y="64" width="44" height="44" fill="none" stroke="#d9822b" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="100" y="128" font-size="11" fill="#d9822b">window 11 × 11</text>
+  <text x="100" y="142" font-size="11" fill="#d9822b">(dashed: next position,</text>
+  <text x="100" y="156" font-size="11" fill="#d9822b">4 pixels to the right)</text>
+  <text x="131" y="275" text-anchor="middle" font-size="10.5" fill="#6e6e73">(window drawn larger than scale)</text>
+  <!-- filter -->
+  <rect x="352" y="96" width="70" height="70" fill="#dbeafe" stroke="#0a66c2"/>
+  <rect x="344" y="104" width="70" height="70" fill="#dcfce7" stroke="#2e8b57"/>
+  <rect x="336" y="112" width="70" height="70" fill="#fee2e2" stroke="#c0392b"/>
+  <text x="380" y="80" text-anchor="middle" font-size="12.5" font-weight="600">1 filter: 11 × 11 × 3</text>
+  <text x="380" y="210" text-anchor="middle" font-size="11.5">= 363 weights</text>
+  <text x="300" y="150" text-anchor="middle" font-size="22">×</text>
+  <!-- sum -->
+  <text x="495" y="150" text-anchor="middle" font-size="12">multiply 363 pairs,</text>
+  <text x="495" y="166" text-anchor="middle" font-size="12">add them all up</text>
+  <line x1="440" y1="176" x2="550" y2="176" stroke="#1d1d1f" stroke-width="1.5" marker-end="url(#ar0)"/>
+  <!-- output -->
+  <rect x="580" y="70" width="150" height="150" fill="#f5f5f7" stroke="#6f42c1"/>
+  <rect x="580" y="70" width="14" height="14" fill="#6f42c1"/>
+  <text x="655" y="58" text-anchor="middle" font-size="12.5" font-weight="600">Output: 55 × 55 numbers</text>
+  <text x="655" y="240" text-anchor="middle" font-size="11.5">one number per window position,</text>
+  <text x="655" y="256" text-anchor="middle" font-size="11.5">for this filter and this image</text>
+  <text x="602" y="98" font-size="11" fill="#6f42c1">← 1 output = 363 multiply-adds</text>
+</svg>
+<figcaption>Figure 0 — One Conv1 output: an 11 × 11 × 3 window of the image, multiplied element by element by one filter, then summed. Moving the window 4 pixels at a time gives 55 positions across and 55 down.</figcaption>
+</figure>
+
+<p><strong>A tiny example.</strong> Imagine a 2 × 2 filter with weights 0.5, 0, −1, 1 over pixels 1, 2, 3, 4. The output is 1 × 0.5 + 2 × 0 + 3 × (−1) + 4 × 1 = <strong>1.5</strong>. Conv1 does exactly this, with 363 pairs instead of 4.</p>
+
+<h3>0.3 Multiply-add and the clock</h3>
+<p>Each "pixel × weight, add to the total" step is one <strong>multiply-add</strong>. The GPU has a single instruction for it, the <strong>FMA</strong> (fused multiply-add). Everything on the chip moves to the beat of a <strong>clock</strong>: at 1.544 GHz, one clock lasts about 0.65 nanoseconds. Each core can start one FMA per clock.</p>
+
+<h3>0.4 Latency versus throughput</h3>
+<div class="plain">Think of a conveyor pizza oven. Each pizza spends 20 minutes inside (that's the <strong>latency</strong>), but a new pizza can go in every minute, so once the oven is full, a pizza comes out every minute (that's the <strong>throughput</strong>). The oven is only efficient if you always have the next pizza ready to put in.</div>
+<p>A GPU core works the same way: one FMA takes about 20 clocks to finish, but a new one can start every clock. Much of GPU design, and of this paper, is about always having the next independent piece of work ready.</p>
+
+<h3>0.5 Memory is far away</h3>
+<div class="plain">Working data is like tools for a craftsman. What's in your hand is instant. What's on your desk takes a moment. What's in the warehouse across town takes ages, so you'd better order many things at once and do something else while you wait.</div>
+<table>
+<tr><th>Memory</th><th>Analogy</th><th>Size (GTX 580)</th><th class="num">Typical wait</th><th>Who can see it</th></tr>
+<tr><td><strong>Registers</strong></td><td>in your hand</td><td>128 KB per SM</td><td class="num">~0 extra clocks</td><td>one thread</td></tr>
+<tr><td><strong>Shared memory</strong></td><td>the team's desk</td><td>48 KB per SM</td><td class="num">~30–50 clocks</td><td>the threads of one block</td></tr>
+<tr><td><strong>L2 cache</strong></td><td>the building's storeroom</td><td>768 KB for the GPU</td><td class="num">less than DRAM</td><td>everyone</td></tr>
+<tr><td><strong>DRAM (global memory)</strong></td><td>the warehouse across town</td><td>1.5–3 GB</td><td class="num">~400–800 clocks</td><td>everyone</td></tr>
+</table>
+
+<div class="remember">GPUs win by doing a huge number of identical, independent small jobs. Each job is slow to finish (latency), so the GPU keeps many jobs going at once (throughput). Memory far from the cores is slow, so good programs bring data close and reuse it.</div>
+
+<!-- ============================================================ -->
+<h2>1. The workload and the machine</h2>
+
+<h3>1.1 Conv1 on one GPU</h3>
+<p>Conv1 slides 96 filters of size 11 × 11 × 3 over each 227 × 227 RGB image, moving 4 pixels at each step. AlexNet splits the filters across its two GPUs, so each GPU computes 48 of them.</p>
+
+<table>
+<tr><th>Quantity</th><th class="num">Value</th><th>Where it comes from</th></tr>
+<tr><td>Output positions per row and column</td><td class="num">55</td><td>(227 − 11) / 4 + 1</td></tr>
+<tr><td>Outputs per image per GPU</td><td class="num">145,200</td><td>55 × 55 × 48 filters</td></tr>
+<tr><td>Outputs per batch per GPU</td><td class="num">18,585,600</td><td>145,200 × 128 images</td></tr>
+<tr><td>Multiply-adds per output</td><td class="num">363</td><td>11 × 11 × 3</td></tr>
+<tr><td>Multiply-adds per batch per GPU</td><td class="num">≈ 6.75 billion</td><td>18,585,600 × 363</td></tr>
+</table>
+
+<p>Why 55? The window is 11 pixels wide and must fit inside 227 pixels, so its left edge can be at pixel 0 up to pixel 216, i.e. 216 pixels of room. Moving 4 pixels at a time gives 216 ÷ 4 = 54 moves, plus the starting position = 55 positions.</p>
+
+<p>The key property: <strong>every output is independent</strong>. Output (image <em>n</em>, filter <em>k</em>, row <em>y</em>, column <em>x</em>) needs only one 11 × 11 × 3 input window and one filter. It never needs another output. That independence is what makes the layer massively parallel.</p>
+
+<h3>1.2 The GTX 580 (Fermi GF110)</h3>
+
+<figure>
+<svg viewBox="0 0 860 360" xmlns="http://www.w3.org/2000/svg">
+  <!-- chip -->
+  <rect x="10" y="10" width="330" height="250" rx="10" fill="#f5f5f7" stroke="#86868b"/>
+  <text x="175" y="32" text-anchor="middle" font-size="14" font-weight="600">GTX 580 chip (GF110)</text>
+  <g font-size="10" text-anchor="middle">
+    <!-- 16 SMs in 4x4 -->
+    <g fill="#dbeafe" stroke="#0a66c2">
+      <rect x="30" y="45" width="65" height="34" rx="4"/><rect x="105" y="45" width="65" height="34" rx="4"/><rect x="180" y="45" width="65" height="34" rx="4"/><rect x="255" y="45" width="65" height="34" rx="4"/>
+      <rect x="30" y="87" width="65" height="34" rx="4"/><rect x="105" y="87" width="65" height="34" rx="4"/><rect x="180" y="87" width="65" height="34" rx="4"/><rect x="255" y="87" width="65" height="34" rx="4"/>
+      <rect x="30" y="150" width="65" height="34" rx="4"/><rect x="105" y="150" width="65" height="34" rx="4"/><rect x="180" y="150" width="65" height="34" rx="4"/><rect x="255" y="150" width="65" height="34" rx="4"/>
+      <rect x="30" y="192" width="65" height="34" rx="4"/><rect x="105" y="192" width="65" height="34" rx="4"/><rect x="180" y="192" width="65" height="34" rx="4"/><rect x="255" y="192" width="65" height="34" rx="4"/>
+    </g>
+    <g fill="#0a66c2">
+      <text x="62" y="66">SM 0</text><text x="137" y="66">SM 1</text><text x="212" y="66">SM 2</text><text x="287" y="66">SM 3</text>
+      <text x="62" y="108">SM 4</text><text x="137" y="108">SM 5</text><text x="212" y="108">SM 6</text><text x="287" y="108">SM 7</text>
+      <text x="62" y="171">SM 8</text><text x="137" y="171">SM 9</text><text x="212" y="171">SM 10</text><text x="287" y="171">SM 11</text>
+      <text x="62" y="213">SM 12</text><text x="137" y="213">SM 13</text><text x="212" y="213">SM 14</text><text x="287" y="213">SM 15</text>
+    </g>
+  </g>
+  <rect x="30" y="127" width="290" height="18" rx="3" fill="#fde7c8" stroke="#d9822b"/>
+  <text x="175" y="140" text-anchor="middle" font-size="11">L2 cache 768 KB (shared by all SMs)</text>
+  <text x="175" y="248" text-anchor="middle" font-size="11" fill="#6e6e73">16 SMs × 32 cores = 512 cores @ 1.544 GHz</text>
+  <!-- DRAM -->
+  <rect x="30" y="285" width="290" height="30" rx="5" fill="#e8f5e9" stroke="#2e8b57"/>
+  <text x="175" y="305" text-anchor="middle" font-size="12">GDDR5 memory 1.5 GB (3 GB for AlexNet)</text>
+  <line x1="175" y1="260" x2="175" y2="285" stroke="#2e8b57" stroke-width="3"/>
+  <text x="185" y="277" font-size="11" fill="#2e8b57">192 GB/s, ~400–800 clocks latency</text>
+  <text x="175" y="340" text-anchor="middle" font-size="11" fill="#6e6e73">Host CPU ⇄ GPU over PCIe 2.0 x16 (~8 GB/s)</text>
+
+  <!-- zoom lines -->
+  <line x1="320" y1="45" x2="390" y2="12" stroke="#0a66c2" stroke-dasharray="4 3"/>
+  <line x1="320" y1="79" x2="390" y2="348" stroke="#0a66c2" stroke-dasharray="4 3"/>
+
+  <!-- SM detail -->
+  <rect x="390" y="12" width="460" height="336" rx="10" fill="#ffffff" stroke="#0a66c2" stroke-width="1.5"/>
+  <text x="620" y="33" text-anchor="middle" font-size="14" font-weight="600" fill="#0a66c2">One SM (streaming multiprocessor)</text>
+  <!-- schedulers -->
+  <rect x="405" y="44" width="215" height="38" rx="5" fill="#ede7f6" stroke="#6f42c1"/>
+  <text x="512" y="60" text-anchor="middle" font-size="11.5" font-weight="600">Warp scheduler 0 + dispatch</text>
+  <text x="512" y="75" text-anchor="middle" font-size="10">picks from up to 24 warps (even IDs)</text>
+  <rect x="620" y="44" width="215" height="38" rx="5" fill="#ede7f6" stroke="#6f42c1" transform="translate(5,0)"/>
+  <text x="732" y="60" text-anchor="middle" font-size="11.5" font-weight="600">Warp scheduler 1 + dispatch</text>
+  <text x="732" y="75" text-anchor="middle" font-size="10">picks from up to 24 warps (odd IDs)</text>
+  <!-- register file -->
+  <rect x="405" y="90" width="430" height="26" rx="4" fill="#fff3e0" stroke="#d9822b"/>
+  <text x="620" y="107" text-anchor="middle" font-size="11">Register file: 32,768 × 32-bit = 128 KB (private to each thread)</text>
+  <!-- core groups -->
+  <rect x="405" y="124" width="135" height="120" rx="5" fill="#f5f5f7" stroke="#86868b"/>
+  <text x="472" y="140" text-anchor="middle" font-size="11" font-weight="600">16 cores (group A)</text>
+  <rect x="548" y="124" width="135" height="120" rx="5" fill="#f5f5f7" stroke="#86868b"/>
+  <text x="615" y="140" text-anchor="middle" font-size="11" font-weight="600">16 cores (group B)</text>
+  <g fill="#bfdbfe" stroke="#0a66c2" stroke-width="0.8">
+    <!-- group A 4x4 -->
+    <rect x="417" y="148" width="24" height="20"/><rect x="445" y="148" width="24" height="20"/><rect x="473" y="148" width="24" height="20"/><rect x="501" y="148" width="24" height="20"/>
+    <rect x="417" y="171" width="24" height="20"/><rect x="445" y="171" width="24" height="20"/><rect x="473" y="171" width="24" height="20"/><rect x="501" y="171" width="24" height="20"/>
+    <rect x="417" y="194" width="24" height="20"/><rect x="445" y="194" width="24" height="20"/><rect x="473" y="194" width="24" height="20"/><rect x="501" y="194" width="24" height="20"/>
+    <rect x="417" y="217" width="24" height="20"/><rect x="445" y="217" width="24" height="20"/><rect x="473" y="217" width="24" height="20"/><rect x="501" y="217" width="24" height="20"/>
+    <!-- group B 4x4 -->
+    <rect x="560" y="148" width="24" height="20"/><rect x="588" y="148" width="24" height="20"/><rect x="616" y="148" width="24" height="20"/><rect x="644" y="148" width="24" height="20"/>
+    <rect x="560" y="171" width="24" height="20"/><rect x="588" y="171" width="24" height="20"/><rect x="616" y="171" width="24" height="20"/><rect x="644" y="171" width="24" height="20"/>
+    <rect x="560" y="194" width="24" height="20"/><rect x="588" y="194" width="24" height="20"/><rect x="616" y="194" width="24" height="20"/><rect x="644" y="194" width="24" height="20"/>
+    <rect x="560" y="217" width="24" height="20"/><rect x="588" y="217" width="24" height="20"/><rect x="616" y="217" width="24" height="20"/><rect x="644" y="217" width="24" height="20"/>
+  </g>
+  <rect x="691" y="124" width="70" height="120" rx="5" fill="#e8f5e9" stroke="#2e8b57"/>
+  <text x="726" y="178" text-anchor="middle" font-size="11" font-weight="600">16</text>
+  <text x="726" y="193" text-anchor="middle" font-size="11">LD/ST</text>
+  <rect x="769" y="124" width="66" height="120" rx="5" fill="#fdecea" stroke="#c0392b"/>
+  <text x="802" y="178" text-anchor="middle" font-size="11" font-weight="600">4</text>
+  <text x="802" y="193" text-anchor="middle" font-size="11">SFU</text>
+  <text x="802" y="208" text-anchor="middle" font-size="9" fill="#6e6e73">sin, exp…</text>
+  <!-- shared mem -->
+  <rect x="405" y="252" width="430" height="30" rx="4" fill="#e0f2f1" stroke="#00897b"/>
+  <text x="620" y="271" text-anchor="middle" font-size="11">64 KB on-chip: 48 KB shared memory + 16 KB L1 (or 16 + 48)</text>
+  <text x="620" y="303" text-anchor="middle" font-size="11" fill="#6e6e73">Each core: 1 FP32 FMA per clock (≈20-clock pipeline)</text>
+  <text x="620" y="320" text-anchor="middle" font-size="11" fill="#6e6e73">One warp instruction = 32 threads on 16 lanes over 2 clocks</text>
+  <text x="620" y="337" text-anchor="middle" font-size="11" fill="#6e6e73">Holds up to 8 blocks · 48 warps · 1,536 threads at once</text>
+</svg>
+<figcaption>Figure 1 — The GTX 580: 16 SMs share an L2 cache and 192 GB/s of DRAM bandwidth. Each SM has 32 cores in two groups of 16, two warp schedulers, a 128 KB register file and 64 KB of configurable shared memory / L1.</figcaption>
+</figure>
+
+<div class="plain">The chip is a building with 16 classrooms (SMs). Each classroom has 32 workers (cores), 2 supervisors who call out instructions (warp schedulers), a shared whiteboard (shared memory) and a set of personal notepads (registers). All classrooms share one storeroom (L2) and one distant warehouse (DRAM).</div>
+
+<p>Peak arithmetic: 512 cores × 1 FMA per clock × 2 FLOPs per FMA × 1.544 GHz ≈ <strong>1.58 TFLOPS</strong>. If nothing ever stalled, Conv1's 6.75 billion FMAs would take about <strong>8.5 ms</strong> per GPU per batch.</p>
+
+<!-- ============================================================ -->
+<h2>2. The four-level decomposition</h2>
+
+<div class="plain">Imagine grading a national exam with 18.6 million answers. One <strong>grader</strong> (thread) grades one answer. Graders sit in <strong>rows of 32</strong> (warps) and a supervisor calls out each step, "read line 1, check it, add the points", and the whole row does it at the same time, each on their own answer. Eight rows form a <strong>team</strong> of 256 (a block) that works in one classroom and shares a whiteboard. The <strong>whole exam</strong> (grid) is 72,600 teams' worth of work. The building only has room for 96 teams at a time, so teams come in, finish their stack and leave, and the next team takes their place.</div>
+
+<p>CUDA describes parallel work in four nested levels. Each software level has a hardware counterpart that runs it.</p>
+
+<figure>
+<svg viewBox="0 0 860 330" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#6e6e73"/></marker></defs>
+  <text x="140" y="20" text-anchor="middle" font-size="13" font-weight="600" fill="#6e6e73">WORK (Conv1, GPU 1)</text>
+  <text x="430" y="20" text-anchor="middle" font-size="13" font-weight="600" fill="#6f42c1">CUDA SOFTWARE</text>
+  <text x="720" y="20" text-anchor="middle" font-size="13" font-weight="600" fill="#0a66c2">GTX 580 HARDWARE</text>
+  <!-- rows -->
+  <g font-size="12">
+    <!-- row 1 -->
+    <rect x="15" y="32" width="250" height="62" rx="7" fill="#f5f5f7" stroke="#86868b"/>
+    <text x="140" y="56" text-anchor="middle" font-weight="600">All of Conv1, batch of 128</text>
+    <text x="140" y="76" text-anchor="middle">18,585,600 outputs</text>
+    <rect x="305" y="32" width="250" height="62" rx="7" fill="#ede7f6" stroke="#6f42c1"/>
+    <text x="430" y="56" text-anchor="middle" font-weight="600">Grid (one kernel launch)</text>
+    <text x="430" y="76" text-anchor="middle">72,600 blocks</text>
+    <rect x="595" y="32" width="250" height="62" rx="7" fill="#dbeafe" stroke="#0a66c2"/>
+    <text x="720" y="56" text-anchor="middle" font-weight="600">Whole GPU</text>
+    <text x="720" y="76" text-anchor="middle">16 SMs, 512 cores</text>
+    <!-- row 2 -->
+    <rect x="15" y="108" width="250" height="62" rx="7" fill="#f5f5f7" stroke="#86868b"/>
+    <text x="140" y="132" text-anchor="middle" font-weight="600">One output tile</text>
+    <text x="140" y="152" text-anchor="middle">256 outputs sharing an input patch</text>
+    <rect x="305" y="108" width="250" height="62" rx="7" fill="#ede7f6" stroke="#6f42c1"/>
+    <text x="430" y="132" text-anchor="middle" font-weight="600">Thread block</text>
+    <text x="430" y="152" text-anchor="middle">256 threads = 8 warps</text>
+    <rect x="595" y="108" width="250" height="62" rx="7" fill="#dbeafe" stroke="#0a66c2"/>
+    <text x="720" y="132" text-anchor="middle" font-weight="600">One SM</text>
+    <text x="720" y="152" text-anchor="middle">shared memory, barrier hardware</text>
+    <!-- row 3 -->
+    <rect x="15" y="184" width="250" height="62" rx="7" fill="#f5f5f7" stroke="#86868b"/>
+    <text x="140" y="208" text-anchor="middle" font-weight="600">32 neighbouring outputs</text>
+    <text x="140" y="228" text-anchor="middle">same filter, same step</text>
+    <rect x="305" y="184" width="250" height="62" rx="7" fill="#ede7f6" stroke="#6f42c1"/>
+    <text x="430" y="208" text-anchor="middle" font-weight="600">Warp</text>
+    <text x="430" y="228" text-anchor="middle">32 threads, one instruction (SIMT)</text>
+    <rect x="595" y="184" width="250" height="62" rx="7" fill="#dbeafe" stroke="#0a66c2"/>
+    <text x="720" y="208" text-anchor="middle" font-weight="600">Warp scheduler + 16 lanes</text>
+    <text x="720" y="228" text-anchor="middle">1 warp instruction per 2 clocks</text>
+    <!-- row 4 -->
+    <rect x="15" y="260" width="250" height="62" rx="7" fill="#f5f5f7" stroke="#86868b"/>
+    <text x="140" y="284" text-anchor="middle" font-weight="600">One output value</text>
+    <text x="140" y="304" text-anchor="middle">363 multiply-adds, in sequence</text>
+    <rect x="305" y="260" width="250" height="62" rx="7" fill="#ede7f6" stroke="#6f42c1"/>
+    <text x="430" y="284" text-anchor="middle" font-weight="600">Thread</text>
+    <text x="430" y="304" text-anchor="middle">own registers, own running sum</text>
+    <rect x="595" y="260" width="250" height="62" rx="7" fill="#dbeafe" stroke="#0a66c2"/>
+    <text x="720" y="284" text-anchor="middle" font-weight="600">CUDA core (lane)</text>
+    <text x="720" y="304" text-anchor="middle">1 FMA per clock, pipelined</text>
+  </g>
+  <g stroke="#6e6e73" stroke-width="1.5" marker-end="url(#ar)">
+    <line x1="265" y1="63" x2="303" y2="63"/><line x1="555" y1="63" x2="593" y2="63"/>
+    <line x1="265" y1="139" x2="303" y2="139"/><line x1="555" y1="139" x2="593" y2="139"/>
+    <line x1="265" y1="215" x2="303" y2="215"/><line x1="555" y1="215" x2="593" y2="215"/>
+    <line x1="265" y1="291" x2="303" y2="291"/><line x1="555" y1="291" x2="593" y2="291"/>
+  </g>
+</svg>
+<figcaption>Figure 2 — Each level of the work maps to a CUDA concept, and each CUDA concept runs on a level of the hardware.</figcaption>
+</figure>
+
+<table>
+<tr><th>Level</th><th>Who decides its size</th><th>Conv1 value</th><th>Lives on</th><th>Can cooperate through</th></tr>
+<tr><td><strong>Thread</strong></td><td>—</td><td>1 output</td><td>one core lane, its registers</td><td>its own registers only</td></tr>
+<tr><td><strong>Warp</strong></td><td>hardware (always 32)</td><td>32 threads</td><td>one warp scheduler</td><td>executes in lock-step; warp shuffles (later GPUs)</td></tr>
+<tr><td><strong>Block</strong></td><td>programmer (≤ 1,024 on Fermi)</td><td>256 threads</td><td>one SM, for its whole life</td><td>shared memory + <code>__syncthreads()</code></td></tr>
+<tr><td><strong>Grid</strong></td><td>programmer</td><td>72,600 blocks</td><td>whole GPU</td><td>global memory only; no barrier inside a kernel</td></tr>
+</table>
+
+<p>In code, the programmer chooses only the block size and the number of blocks:</p>
+<pre><code>conv1&lt;&lt;&lt;72600, 256&gt;&gt;&gt;(d_input, d_weights, d_output);   <span class="c">// 72,600 × 256 = 18,585,600 threads</span></code></pre>
+<p>Inside the kernel, each thread finds out who it is from built-in variables: <code>threadIdx.x</code> (0–255, its number within the block), <code>blockIdx.x</code> (0–72,599, its block's number), and <code>blockDim.x</code> (256). Warps are formed automatically: threads 0–31 of a block are warp 0, threads 32–63 are warp 1, and so on, so <code>threadIdx.x / 32</code> is the warp number and <code>threadIdx.x % 32</code> the lane.</p>
+
+<h3>2.1 Worked example: following one output through the machine</h3>
+<p>Let's follow one specific output value: <strong>image 5, filter 7, output row 10, output column 20</strong>. The naive kernel (section 5) numbers outputs so that the column changes fastest, then the row, then the filter, then the image:</p>
+<p style="text-align:center"><code>id = ((n × 48 + k) × 55 + y) × 55 + x</code></p>
+
+<table>
+<tr><th>Step</th><th>Calculation</th><th>Result</th></tr>
+<tr><td>1. Global thread number</td><td>((5 × 48 + 7) × 55 + 10) × 55 + 20</td><td><strong>747,745</strong></td></tr>
+<tr><td>2. Which block?</td><td>747,745 ÷ 256 = 2,920.88… → keep the whole part</td><td><code>blockIdx.x</code> = <strong>2,920</strong></td></tr>
+<tr><td>3. Which thread in the block?</td><td>747,745 − 2,920 × 256 = 747,745 − 747,520</td><td><code>threadIdx.x</code> = <strong>225</strong></td></tr>
+<tr><td>4. Which warp in the block?</td><td>225 ÷ 32 = 7.03 → 7; remainder 225 − 224 = 1</td><td>warp <strong>7</strong>, lane <strong>1</strong></td></tr>
+<tr><td>5. Which SM?</td><td>Decided by the hardware when block 2,920 is started</td><td>any free SM, e.g. SM 9</td></tr>
+<tr><td>6. Which scheduler?</td><td>warp 7 has an odd number</td><td>scheduler 1, lanes 16–31</td></tr>
+<tr><td>7. What it reads</td><td>top-left input pixel = (row 10 × 4, column 20 × 4)</td><td>window rows 40–50, columns 80–90, all 3 colours</td></tr>
+<tr><td>8. What it does</td><td>363 FMAs in a loop, sum kept in a register</td><td>one number written to <code>out[747,745]</code></td></tr>
+</table>
+<p>Its 31 warp neighbours, lanes 0 and 2–31, compute columns 19 and 21–50 of the same row and filter. They all execute each FMA instruction together.</p>
+
+<!-- ============================================================ -->
+<h2>3. Why decompose the work this way</h2>
+
+<div class="plain">Each level of grouping exists because something becomes cheaper when you share it: one instruction shared by 32 workers, one whiteboard shared by a team, and a "teams don't need each other" rule that lets you add more classrooms without changing anything.</div>
+<p>Each level exists for a specific hardware reason.</p>
+
+<ol>
+<li><strong>Threads express the independent work.</strong> One thread per output is the simplest way to say "these 18.6 million computations don't depend on each other". The programmer writes code for one thread; the GPU runs millions of copies.</li>
+<li><strong>Warps make instruction control cheap.</strong> Fetching, decoding and scheduling an instruction costs chip area and energy. Sharing that cost across 32 threads lets most of the chip be arithmetic units instead of control logic. This is the main reason a GPU has 512 cores where a 2012 CPU had 4–8.</li>
+<li><strong>Blocks give locality and cooperation.</strong> Neighbouring Conv1 outputs read overlapping input windows. Putting them in one block on one SM lets them load the shared input patch once into fast on-chip shared memory and reuse it. The block is also the largest group that can synchronise cheaply, because all its threads sit on the same SM.</li>
+<li><strong>The grid gives scalability.</strong> Blocks are independent and may run in any order, on any SM. The same program therefore runs on a GPU with 2 SMs or 132 SMs; a bigger GPU simply runs more blocks at once. No code change is needed.</li>
+</ol>
+
+<div class="key"><strong>The design principle:</strong> cooperation is cheap only between threads that are physically close. CUDA makes that explicit. Threads in a warp share an instruction; threads in a block share an SM and its memory; blocks share nothing but global memory.</div>
+
+<!-- ============================================================ -->
+<h2>4. What actually runs in parallel</h2>
+
+<div class="plain">Think of a busy restaurant. There are customers queuing outside (all the work in the grid), customers seated at tables with menus (resident warps, ready to go), and customers being served by a waiter at this exact moment (instructions executing now). The restaurant runs well when there are always seated customers ready for the next waiter who becomes free.</div>
+<p>"Parallel" means different things at different levels. It's useful to separate three numbers: work that <em>could</em> run in parallel, work that is <em>resident</em> on the chip, and work that is <em>executing</em> in a given clock.</p>
+
+<table>
+<tr><th>Level</th><th class="num">Count</th><th>Meaning</th></tr>
+<tr><td>Independent threads in the grid</td><td class="num">18,585,600</td><td>All could run in any order. This is the available parallelism.</td></tr>
+<tr><td>Resident threads (on the chip at once)</td><td class="num">24,576</td><td>16 SMs × 6 blocks × 256 threads. Their registers are all allocated.</td></tr>
+<tr><td>Resident warps</td><td class="num">768</td><td>16 SMs × 48 warps. Each scheduler chooses among 24.</td></tr>
+<tr><td>Warp instructions issued per 2 clocks</td><td class="num">32</td><td>16 SMs × 2 schedulers.</td></tr>
+<tr><td>FMAs completed per clock</td><td class="num">512</td><td>One per core: the real hardware parallelism.</td></tr>
+</table>
+
+<p><strong>Inside one thread, the work is serial.</strong> Its 363 multiply-adds form a chain: each needs the previous running sum. Parallelism comes from running many threads side by side, not from splitting one output. With 18.6 million independent outputs available, there is no need to split them.</p>
+
+<p><strong>Blocks run in waves.</strong> Only 96 blocks fit on the chip at once (16 SMs × 6). The hardware block scheduler hands out new blocks as old ones finish, so Conv1 runs as about 72,600 ÷ 96 ≈ 756 waves.</p>
+
+<figure>
+<svg viewBox="0 0 860 250" xmlns="http://www.w3.org/2000/svg">
+  <text x="105" y="22" text-anchor="middle" font-size="13" font-weight="600">Grid: 72,600 blocks waiting</text>
+  <g fill="#ede7f6" stroke="#6f42c1">
+    <rect x="20" y="35" width="170" height="20" rx="3"/><rect x="20" y="59" width="170" height="20" rx="3"/><rect x="20" y="83" width="170" height="20" rx="3"/><rect x="20" y="107" width="170" height="20" rx="3"/><rect x="20" y="131" width="170" height="20" rx="3"/>
+  </g>
+  <g font-size="11" text-anchor="middle">
+    <text x="105" y="49">block 96</text><text x="105" y="73">block 97</text><text x="105" y="97">block 98</text><text x="105" y="121">…</text><text x="105" y="145">block 72,599</text>
+  </g>
+  <text x="105" y="178" text-anchor="middle" font-size="11" fill="#6e6e73">Hardware block scheduler</text>
+  <text x="105" y="194" text-anchor="middle" font-size="11" fill="#6e6e73">starts a new block whenever</text>
+  <text x="105" y="210" text-anchor="middle" font-size="11" fill="#6e6e73">a running one finishes</text>
+  <defs><marker id="ar2" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6f42c1"/></marker></defs>
+  <line x1="195" y1="95" x2="240" y2="95" stroke="#6f42c1" stroke-width="2" marker-end="url(#ar2)"/>
+  <!-- 16 SMs, 6 slots each, shown as 8 SMs + dots -->
+  <text x="545" y="22" text-anchor="middle" font-size="13" font-weight="600">16 SMs × 6 resident blocks = 96 running</text>
+  <g stroke="#0a66c2" fill="#dbeafe">
+    <rect x="250" y="35" width="66" height="160" rx="5"/><rect x="324" y="35" width="66" height="160" rx="5"/><rect x="398" y="35" width="66" height="160" rx="5"/><rect x="472" y="35" width="66" height="160" rx="5"/>
+    <rect x="620" y="35" width="66" height="160" rx="5"/><rect x="694" y="35" width="66" height="160" rx="5"/><rect x="768" y="35" width="66" height="160" rx="5"/>
+  </g>
+  <text x="579" y="120" text-anchor="middle" font-size="20" fill="#6e6e73">· · ·</text>
+  <g fill="#c4b5fd" stroke="#6f42c1" stroke-width="0.8">
+    <!-- 6 slots each -->
+    <rect x="257" y="42" width="52" height="20"/><rect x="257" y="66" width="52" height="20"/><rect x="257" y="90" width="52" height="20"/><rect x="257" y="114" width="52" height="20"/><rect x="257" y="138" width="52" height="20"/><rect x="257" y="162" width="52" height="20"/>
+    <rect x="331" y="42" width="52" height="20"/><rect x="331" y="66" width="52" height="20"/><rect x="331" y="90" width="52" height="20"/><rect x="331" y="114" width="52" height="20"/><rect x="331" y="138" width="52" height="20"/><rect x="331" y="162" width="52" height="20"/>
+    <rect x="405" y="42" width="52" height="20"/><rect x="405" y="66" width="52" height="20"/><rect x="405" y="90" width="52" height="20"/><rect x="405" y="114" width="52" height="20"/><rect x="405" y="138" width="52" height="20"/><rect x="405" y="162" width="52" height="20"/>
+    <rect x="479" y="42" width="52" height="20"/><rect x="479" y="66" width="52" height="20"/><rect x="479" y="90" width="52" height="20"/><rect x="479" y="114" width="52" height="20"/><rect x="479" y="138" width="52" height="20"/><rect x="479" y="162" width="52" height="20"/>
+    <rect x="627" y="42" width="52" height="20"/><rect x="627" y="66" width="52" height="20"/><rect x="627" y="90" width="52" height="20"/><rect x="627" y="114" width="52" height="20"/><rect x="627" y="138" width="52" height="20"/><rect x="627" y="162" width="52" height="20"/>
+    <rect x="701" y="42" width="52" height="20"/><rect x="701" y="66" width="52" height="20"/><rect x="701" y="90" width="52" height="20"/><rect x="701" y="114" width="52" height="20"/><rect x="701" y="138" width="52" height="20"/><rect x="701" y="162" width="52" height="20"/>
+    <rect x="775" y="42" width="52" height="20"/><rect x="775" y="66" width="52" height="20"/><rect x="775" y="90" width="52" height="20"/><rect x="775" y="114" width="52" height="20"/><rect x="775" y="138" width="52" height="20"/><rect x="775" y="162" width="52" height="20"/>
+  </g>
+  <g font-size="10" text-anchor="middle" fill="#0a66c2">
+    <text x="283" y="210">SM 0</text><text x="357" y="210">SM 1</text><text x="431" y="210">SM 2</text><text x="505" y="210">SM 3</text>
+    <text x="653" y="210">SM 13</text><text x="727" y="210">SM 14</text><text x="801" y="210">SM 15</text>
+  </g>
+  <text x="545" y="238" text-anchor="middle" font-size="11.5" fill="#6e6e73">Each slot = 1 block of 8 warps. 6 × 8 = 48 warps per SM, the Fermi maximum. Conv1 needs ≈ 756 waves.</text>
+</svg>
+<figcaption>Figure 3 — Blocks are queued and dispatched to SMs as space frees up. A block never moves once started, and blocks run in no guaranteed order.</figcaption>
+</figure>
+
+<div class="remember">18.6 million threads <em>could</em> run in any order; 24,576 sit on the chip at once; 512 FMAs actually happen each clock. Inside one thread, the 363 steps run one after another.</div>
+
+<!-- ============================================================ -->
+<h2>5. A first kernel: one thread per output</h2>
+
+<p>The simplest Conv1 kernel gives each thread one output. The thread turns its global number into (image, filter, row, column), then runs its 363 FMAs in a loop.</p>
+
+<pre><code><span class="c">// Layout: input [128][3][227][227], weights [48][3][11][11], output [128][48][55][55]</span>
+#define IN  227
+#define OUT 55
+#define F   11
+#define S   4
+#define K   48
+#define TOTAL (128 * K * OUT * OUT)          <span class="c">// 18,585,600</span>
+
+__global__ void conv1_naive(const float* in, const float* w, float* out)
+{
+    int id = blockIdx.x * blockDim.x + threadIdx.x;   <span class="c">// 0 … 18,585,599</span>
+    if (id &gt;= TOTAL) return;                          <span class="c">// guard for a partly-full last block</span>
+
+    int x = id % OUT;                                 <span class="c">// output column (fastest-changing)</span>
+    int y = (id / OUT) % OUT;                         <span class="c">// output row</span>
+    int k = (id / (OUT * OUT)) % K;                   <span class="c">// filter</span>
+    int n = id / (OUT * OUT * K);                     <span class="c">// image</span>
+
+    float sum = 0.0f;                                 <span class="c">// lives in a register</span>
+    for (int c = 0; c &lt; 3; ++c)
+        for (int fy = 0; fy &lt; F; ++fy)
+            for (int fx = 0; fx &lt; F; ++fx)
+                sum = fmaf(in[((n * 3 + c) * IN + y * S + fy) * IN + x * S + fx],
+                           w [((k * 3 + c) * F  + fy) * F + fx],
+                           sum);                      <span class="c">// one FFMA instruction</span>
+    out[id] = sum;
+}
+
+<span class="c">// Host side</span>
+int threads = 256;
+int blocks  = (TOTAL + threads - 1) / threads;        <span class="c">// = 72,600 (exact here)</span>
+conv1_naive&lt;&lt;&lt;blocks, threads&gt;&gt;&gt;(d_in, d_w, d_out);</code></pre>
+
+<h3>5.1 Reading the code line by line</h3>
+<table>
+<tr><th>Code</th><th>What it means</th></tr>
+<tr><td><code>__global__</code></td><td>"This function runs on the GPU and is launched from the CPU." Every thread runs the whole function.</td></tr>
+<tr><td><code>int id = blockIdx.x * blockDim.x + threadIdx.x;</code></td><td>Each thread computes its own unique number, like "team number × team size + seat number". For our example: 2,920 × 256 + 225 = 747,745.</td></tr>
+<tr><td><code>if (id &gt;= TOTAL) return;</code></td><td>Safety check: if the last block had spare threads, they stop here.</td></tr>
+<tr><td><code>x = id % OUT</code>, <code>y = (id / OUT) % OUT</code>, …</td><td>Turn the single number back into (image, filter, row, column), like turning a total number of seconds back into hours, minutes and seconds. For 747,745: x = 20, y = 10, k = 7, n = 5.</td></tr>
+<tr><td><code>float sum = 0.0f;</code></td><td>The running total, kept in a register (the thread's "hand").</td></tr>
+<tr><td>Three nested <code>for</code> loops</td><td>Visit the 3 colours × 11 rows × 11 columns of the window: 363 steps.</td></tr>
+<tr><td><code>in[((n*3 + c)*IN + y*S + fy)*IN + x*S + fx]</code></td><td>Memory is one long line of numbers, so a 4-D array is stored "flattened", like finding a word in a library by (book, page, line, letter). This formula computes the position in that long line.</td></tr>
+<tr><td><code>fmaf(a, b, sum)</code></td><td>Computes <code>a × b + sum</code> in one FMA instruction.</td></tr>
+<tr><td><code>out[id] = sum;</code></td><td>Write the finished output back to GPU memory.</td></tr>
+<tr><td><code>conv1_naive&lt;&lt;&lt;blocks, threads&gt;&gt;&gt;(…)</code></td><td>CPU side: "launch 72,600 blocks of 256 threads each running this function."</td></tr>
+</table>
+
+<h3>5.2 What one warp does</h3>
+<p>Its 32 threads have consecutive <code>id</code>s, so mostly 32 consecutive columns of the same row, filter and image.</p>
+<ul>
+<li><strong>The weight</strong> is the same for all 32 threads: one value is fetched and broadcast.</li>
+<li><strong>The input pixels</strong> are 4 floats apart (the stride), so one warp's 32 reads span 512 bytes for 128 useful bytes.</li>
+<li><strong>The FMA</strong> is one instruction for 32 threads.</li>
+</ul>
+
+<div class="note"><strong>Why this kernel is slow.</strong> Each output loads 363 pixels and 363 weights: 18.6 M × 726 × 4 B ≈ <strong>54 GB of loads</strong> per batch. Even if caches absorb much of it, the arithmetic is starved. Every input pixel is used by up to about 8 overlapping windows and all 48 filters, but this kernel reloads it each time. Section 6 fixes that.</div>
+
+<!-- ============================================================ -->
+<h2>6. Sharing data: blocks, shared memory and <code>__syncthreads()</code></h2>
+
+<div class="plain">Picture a team of 256 people who each need to read parts of the same big map. Instead of each person driving to the warehouse to fetch their own copy, the team splits the job: each member brings back a few pieces and pins them on the shared whiteboard. Once the whole map is up, everyone works from the whiteboard. The one rule: <strong>nobody starts reading until every piece is pinned</strong>, and <strong>nobody takes the map down until everyone has finished reading</strong>. That rule is <code>__syncthreads()</code>.</div>
+
+<h3>6.1 The idea: load once, reuse many times</h3>
+<p>Group neighbouring outputs into a block. The block copies the input patch it needs into <strong>shared memory</strong>, the SM's fast on-chip memory, once. Then all its threads compute from there.</p>
+
+<p>A practical tile for Fermi: <strong>8 × 8 output positions × 4 filters = 256 threads</strong>.</p>
+<ul>
+<li>Input patch per channel: (8 − 1) × 4 + 11 = <strong>39 × 39 pixels</strong> ≈ 6.1 KB.</li>
+<li>Weights for 4 filters, one channel: 4 × 121 floats ≈ 1.9 KB.</li>
+<li>Total ≈ <strong>7.8 KB per block</strong>. Six blocks fit in 48 KB, which keeps 48 warps per SM.</li>
+</ul>
+<p>A 16 × 16 tile would need a 71 × 71 patch: 20 KB per channel, 59 KB for all three. That exceeds the 48 KB of shared memory, which is why the kernel loads <strong>one channel at a time</strong> and uses a smaller tile.</p>
+
+<h3>6.2 The tiled kernel</h3>
+
+<pre><code>#define TILE  8                                <span class="c">// 8 × 8 output positions per block</span>
+#define KPB   4                                <span class="c">// filters per block</span>
+#define PATCH ((TILE - 1) * S + F)             <span class="c">// 39 input pixels per side</span>
+
+__global__ void __launch_bounds__(256, 6)      <span class="c">// ask the compiler to fit 6 blocks per SM</span>
+conv1_tiled(const float* __restrict__ in, const float* __restrict__ w, float* __restrict__ out)
+{
+    __shared__ float patch[PATCH][PATCH];      <span class="c">// 6.1 KB, visible to the whole block</span>
+    __shared__ float wts[KPB][F][F];           <span class="c">// 1.9 KB</span>
+
+    int tx = threadIdx.x, ty = threadIdx.y, tk = threadIdx.z;      <span class="c">// block is 8 × 8 × 4</span>
+    int tid = (tk * TILE + ty) * TILE + tx;                         <span class="c">// 0 … 255</span>
+
+    int ox = blockIdx.x * TILE + tx;           <span class="c">// output column</span>
+    int oy = blockIdx.y * TILE + ty;           <span class="c">// output row</span>
+    int kg = blockIdx.z % (K / KPB);           <span class="c">// filter group (0 … 11)</span>
+    int n  = blockIdx.z / (K / KPB);           <span class="c">// image (0 … 127)</span>
+    int x0 = blockIdx.x * TILE * S, y0 = blockIdx.y * TILE * S;   <span class="c">// patch origin</span>
+
+    float sum = 0.0f;
+    for (int c = 0; c &lt; 3; ++c) {
+        <span class="c">// (1) Cooperative load: 256 threads copy 1,521 pixels and 484 weights</span>
+        for (int i = tid; i &lt; PATCH * PATCH; i += 256) {
+            int py = i / PATCH, px = i % PATCH;
+            int gy = y0 + py,   gx = x0 + px;
+            patch[py][px] = (gy &lt; IN &amp;&amp; gx &lt; IN) ? in[((n * 3 + c) * IN + gy) * IN + gx] : 0.0f;
+        }
+        for (int i = tid; i &lt; KPB * F * F; i += 256)
+            (&amp;wts[0][0][0])[i] = w[((kg * KPB + i / (F * F)) * 3 + c) * F * F + i % (F * F)];
+
+        __syncthreads();                       <span class="c">// (2) wait: patch and weights are complete</span>
+
+        <span class="c">// (3) Compute: 121 FMAs, all operands from shared memory</span>
+        for (int fy = 0; fy &lt; F; ++fy)
+            for (int fx = 0; fx &lt; F; ++fx)
+                sum = fmaf(patch[ty * S + fy][tx * S + fx], wts[tk][fy][fx], sum);
+
+        __syncthreads();                       <span class="c">// (4) wait: all reads done before next channel overwrites</span>
+    }
+    if (ox &lt; OUT &amp;&amp; oy &lt; OUT)                  <span class="c">// edge tiles: 56 &gt; 55, discard the extra column/row</span>
+        out[((n * K + kg * KPB + tk) * OUT + oy) * OUT + ox] = sum;
+}
+
+<span class="c">// Host side: 7 × 7 tiles per image, 12 filter groups, 128 images</span>
+dim3 block(TILE, TILE, KPB);                   <span class="c">// 256 threads</span>
+dim3 grid(7, 7, (K / KPB) * 128);              <span class="c">// 7 × 7 × 1,536 = 75,264 blocks</span>
+conv1_tiled&lt;&lt;&lt;grid, block&gt;&gt;&gt;(d_in, d_w, d_out);</code></pre>
+
+<h3>6.2.1 New keywords in this kernel</h3>
+<table>
+<tr><th>Keyword</th><th>Meaning</th></tr>
+<tr><td><code>__shared__</code></td><td>The array lives in the SM's shared memory. There is one copy per block, and all 256 threads of that block can read and write it.</td></tr>
+<tr><td><code>dim3 block(8, 8, 4)</code></td><td>A 3-D block of 8 × 8 × 4 = 256 threads. <code>threadIdx.x</code> is the output column within the tile, <code>.y</code> the row, <code>.z</code> which of the 4 filters.</td></tr>
+<tr><td><code>dim3 grid(7, 7, 1536)</code></td><td>A 3-D grid: 7 × 7 tiles cover the 55 × 55 output, and 1,536 = 12 filter groups × 128 images.</td></tr>
+<tr><td><code>__syncthreads()</code></td><td>Barrier: wait here until all 256 threads of the block arrive.</td></tr>
+<tr><td><code>__launch_bounds__(256, 6)</code></td><td>A hint to the compiler: "blocks have 256 threads; please use few enough registers that 6 blocks fit on an SM."</td></tr>
+<tr><td><code>__restrict__</code></td><td>A promise that the arrays don't overlap, which lets the compiler optimise loads.</td></tr>
+</table>
+
+<h3>6.2.2 What happens, step by step, in one block</h3>
+<ol>
+<li>The block starts on some SM. Its 256 threads get their registers, and the block gets its 7.8 KB of shared memory.</li>
+<li><strong>Load colour 0 (red).</strong> Thread 0 copies pixels 0, 256, 512, …; thread 1 copies pixels 1, 257, 513, … Together they copy all 1,521 patch pixels and the 484 weights.</li>
+<li><strong>Barrier (2).</strong> Fast threads wait until the slowest has finished copying.</li>
+<li><strong>Compute.</strong> Each thread does 121 FMAs (11 × 11) for red, reading only from shared memory.</li>
+<li><strong>Barrier (4).</strong> Everyone waits until all threads have finished reading the red patch.</li>
+<li>Repeat steps 2–5 for green and blue, reusing the same shared arrays. After 3 × 121 = 363 FMAs, each thread holds its finished output.</li>
+<li>Threads whose output lies inside the 55 × 55 image write it; the few edge threads outside it don't.</li>
+<li>The block ends, frees its slot, and the hardware starts another block there.</li>
+</ol>
+
+<p>Note that the grid is now 75,264 blocks, not 72,600. Since 55 is not a multiple of 8, the edge tiles cover 56 positions and their extra threads compute values that are thrown away. That's a 3.7% waste, the usual price of tiling.</p>
+
+<p>The payoff: each block loads (1,521 + 484) × 3 floats ≈ 24 KB, so the whole layer loads about <strong>1.8 GB instead of 54 GB</strong>, a 30× reduction.</p>
+
+<h3>6.3 What <code>__syncthreads()</code> does</h3>
+<p><code>__syncthreads()</code> is a <strong>barrier</strong>: no thread in the block continues past it until every thread in the block has reached it. It also guarantees that shared-memory writes made before the barrier are visible to all threads after it.</p>
+
+<figure>
+<svg viewBox="0 0 860 260" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="22" font-size="13" font-weight="600">One block, 8 warps, one channel iteration</text>
+  <g font-size="11">
+    <text x="20" y="52">warp 0</text><text x="20" y="76">warp 1</text><text x="20" y="100">warp 2</text><text x="20" y="124">warp 3</text>
+    <text x="20" y="148">warp 4</text><text x="20" y="172">warp 5</text><text x="20" y="196">warp 6</text><text x="20" y="220">warp 7</text>
+  </g>
+  <!-- load bars of varying length -->
+  <g fill="#bbf7d0" stroke="#2e8b57">
+    <rect x="80" y="40" width="150" height="16" rx="3"/><rect x="80" y="64" width="210" height="16" rx="3"/>
+    <rect x="80" y="88" width="120" height="16" rx="3"/><rect x="80" y="112" width="250" height="16" rx="3"/>
+    <rect x="80" y="136" width="180" height="16" rx="3"/><rect x="80" y="160" width="140" height="16" rx="3"/>
+    <rect x="80" y="184" width="230" height="16" rx="3"/><rect x="80" y="208" width="160" height="16" rx="3"/>
+  </g>
+  <!-- waiting hatches -->
+  <g fill="#f3f4f6" stroke="#cbd5e1" stroke-dasharray="3 2">
+    <rect x="230" y="40" width="110" height="16"/><rect x="290" y="64" width="50" height="16"/>
+    <rect x="200" y="88" width="140" height="16"/><rect x="330" y="112" width="10" height="16"/>
+    <rect x="260" y="136" width="80" height="16"/><rect x="220" y="160" width="120" height="16"/>
+    <rect x="310" y="184" width="30" height="16"/><rect x="240" y="208" width="100" height="16"/>
+  </g>
+  <line x1="342" y1="32" x2="342" y2="232" stroke="#c0392b" stroke-width="2.5"/>
+  <text x="342" y="248" text-anchor="middle" font-size="11" fill="#c0392b" font-weight="600">__syncthreads() (2)</text>
+  <!-- compute bars -->
+  <g fill="#bfdbfe" stroke="#0a66c2">
+    <rect x="346" y="40" width="260" height="16" rx="3"/><rect x="346" y="64" width="240" height="16" rx="3"/>
+    <rect x="346" y="88" width="270" height="16" rx="3"/><rect x="346" y="112" width="250" height="16" rx="3"/>
+    <rect x="346" y="136" width="230" height="16" rx="3"/><rect x="346" y="160" width="265" height="16" rx="3"/>
+    <rect x="346" y="184" width="255" height="16" rx="3"/><rect x="346" y="208" width="245" height="16" rx="3"/>
+  </g>
+  <line x1="620" y1="32" x2="620" y2="232" stroke="#c0392b" stroke-width="2.5"/>
+  <text x="620" y="248" text-anchor="middle" font-size="11" fill="#c0392b" font-weight="600">__syncthreads() (4)</text>
+  <g fill="#bbf7d0" stroke="#2e8b57" opacity="0.7">
+    <rect x="624" y="40" width="120" height="16" rx="3"/><rect x="624" y="64" width="150" height="16" rx="3"/>
+    <rect x="624" y="88" width="100" height="16" rx="3"/><rect x="624" y="112" width="140" height="16" rx="3"/>
+    <rect x="624" y="136" width="130" height="16" rx="3"/><rect x="624" y="160" width="110" height="16" rx="3"/>
+    <rect x="624" y="184" width="160" height="16" rx="3"/><rect x="624" y="208" width="125" height="16" rx="3"/>
+  </g>
+  <!-- legend -->
+  <g font-size="11">
+    <rect x="795" y="40" width="14" height="12" fill="#bbf7d0" stroke="#2e8b57"/><text x="813" y="51">load</text>
+    <rect x="795" y="62" width="14" height="12" fill="#f3f4f6" stroke="#cbd5e1"/><text x="813" y="73">wait</text>
+    <rect x="795" y="84" width="14" height="12" fill="#bfdbfe" stroke="#0a66c2"/><text x="813" y="95">FMAs</text>
+  </g>
+  <text x="680" y="232" font-size="10.5" fill="#6e6e73">next channel…</text>
+</svg>
+<figcaption>Figure 4 — Warps progress at different speeds; some wait longer for memory. Barrier (2) stops anyone from computing on a half-loaded patch. Barrier (4) stops anyone from overwriting the patch while others still read it.</figcaption>
+</figure>
+
+<h3>6.4 Why it is needed: races</h3>
+<ul>
+<li><strong>Without barrier (2):</strong> warp 2 finishes its share of the load early and starts computing. It reads pixels that warp 3 hasn't written yet, so it gets stale or garbage values. The result changes from run to run. This is a <strong>race condition</strong>.</li>
+<li><strong>Without barrier (4):</strong> a fast warp starts loading channel 1 into <code>patch</code> while a slow warp is still reading channel 0 from it.</li>
+</ul>
+
+<h3>6.5 Rules and costs</h3>
+<ul>
+<li><strong>Every thread of the block must reach the same barrier.</strong> Don't put <code>__syncthreads()</code> inside an <code>if</code> that only some threads take: the result is undefined and often a hang. That's why the tiled kernel keeps all threads, including edge threads with no valid output, inside the loop, and checks <code>ox &lt; OUT</code> only at the very end.</li>
+<li><strong>A barrier stalls only its own block.</strong> While one block's warps wait, the scheduler runs warps from the other 5 blocks on the SM. That's one reason to keep several blocks per SM.</li>
+<li><strong>There is no barrier between blocks inside a kernel.</strong> Only 96 of the 72,600 blocks are on the chip at once. A running block waiting for a block that hasn't started yet would wait forever, while holding the slot that block needs: a <strong>deadlock</strong>. Blocks also don't share shared memory, so there would be nothing to synchronise through.</li>
+<li><strong>The global barrier is the kernel boundary.</strong> Kernels launched one after another in the same stream run in order, and a kernel ends only when all its blocks have finished. So Conv1 → ReLU → pooling → Conv2 are separate launches, and each sees the complete result of the previous one.</li>
+<li><strong>For combining results across blocks</strong> within a kernel, use atomic operations on global memory, for example <code>atomicAdd</code>, for things like sums and counters, or a second kernel to combine per-block partial results.</li>
+</ul>
+
+<div class="remember">Shared memory lets a block load data once and reuse it many times. <code>__syncthreads()</code> makes sure nobody reads before the data is complete, and nobody overwrites it while others are still reading. Blocks can't wait for each other; the end of a kernel is the only GPU-wide wait.</div>
+
+<!-- ============================================================ -->
+<h2>7. Keeping the cores busy: latency hiding and interleaving</h2>
+
+<div class="plain">A cook with one pan must stand and wait while the sauce simmers. A cook with 24 pans never waits: while one simmers, they stir another. The GPU scheduler is that cook. Each warp is a pan; whenever one warp must wait for a result, the scheduler instantly turns to another warp that is ready. The more pans on the stove, the less the cook ever stands idle.</div>
+
+<h3>7.1 Latency versus throughput</h3>
+<p>Every instruction takes time to produce its result:</p>
+<table>
+<tr><th>Operation</th><th class="num">Latency (approx., Fermi)</th><th>Throughput per SM</th></tr>
+<tr><td>FMA (register operands)</td><td class="num">~18–22 clocks</td><td>32 per clock (2 warp instructions per 2 clocks)</td></tr>
+<tr><td>Shared-memory load</td><td class="num">~30–50 clocks</td><td>16 LD/ST units</td></tr>
+<tr><td>Global-memory load (DRAM)</td><td class="num">~400–800 clocks</td><td>limited by 192 GB/s for the whole GPU</td></tr>
+</table>
+
+<p>A core is a pipeline: an FMA takes about 20 clocks to finish, but a new one can enter every clock. One thread alone can't use that, because each of its FMAs needs the previous sum. Run alone, its 363 FMAs would take 363 × ~20 ≈ 7,300 clocks with the pipeline mostly empty.</p>
+
+<h3>7.2 The GPU's answer: switch warps every instruction</h3>
+<p>Each scheduler keeps up to 24 warps, with all their registers already on the chip. Every issue slot, it picks <strong>any warp whose next instruction is ready</strong>. Switching costs nothing, because no state is saved or restored. Warps waiting for a result simply sit out until the scoreboard marks it ready.</p>
+
+<figure>
+<svg viewBox="0 0 860 270" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="22" font-size="13" font-weight="600">Scheduler 0 issue slots (one warp instruction every 2 clocks)</text>
+  <!-- time axis -->
+  <line x1="110" y1="200" x2="840" y2="200" stroke="#86868b"/>
+  <g font-size="10" fill="#6e6e73" text-anchor="middle">
+    <text x="110" y="215">0</text><text x="290" y="215">10</text><text x="470" y="215">20</text><text x="650" y="215">30</text><text x="830" y="215">40 clocks</text>
+  </g>
+  <text x="20" y="62" font-size="11">issue slot</text>
+  <!-- slots: each 36px = 2 clocks -->
+  <g font-size="10" text-anchor="middle" font-weight="600">
+    <rect x="110" y="45" width="34" height="26" rx="3" fill="#0a66c2"/><text x="127" y="62" fill="#fff">W0</text>
+    <rect x="146" y="45" width="34" height="26" rx="3" fill="#2e8b57"/><text x="163" y="62" fill="#fff">W2</text>
+    <rect x="182" y="45" width="34" height="26" rx="3" fill="#d9822b"/><text x="199" y="62" fill="#fff">W4</text>
+    <rect x="218" y="45" width="34" height="26" rx="3" fill="#6f42c1"/><text x="235" y="62" fill="#fff">W6</text>
+    <rect x="254" y="45" width="34" height="26" rx="3" fill="#c0392b"/><text x="271" y="62" fill="#fff">W8</text>
+    <rect x="290" y="45" width="34" height="26" rx="3" fill="#00897b"/><text x="307" y="62" fill="#fff">W10</text>
+    <rect x="326" y="45" width="34" height="26" rx="3" fill="#8d6e63"/><text x="343" y="62" fill="#fff">W12</text>
+    <rect x="362" y="45" width="34" height="26" rx="3" fill="#546e7a"/><text x="379" y="62" fill="#fff">W14</text>
+    <rect x="398" y="45" width="34" height="26" rx="3" fill="#ad1457"/><text x="415" y="62" fill="#fff">W16</text>
+    <rect x="434" y="45" width="34" height="26" rx="3" fill="#5d4037"/><text x="451" y="62" fill="#fff">W18</text>
+    <rect x="470" y="45" width="34" height="26" rx="3" fill="#0a66c2"/><text x="487" y="62" fill="#fff">W0</text>
+    <rect x="506" y="45" width="34" height="26" rx="3" fill="#2e8b57"/><text x="523" y="62" fill="#fff">W2</text>
+    <rect x="542" y="45" width="34" height="26" rx="3" fill="#6f42c1"/><text x="559" y="62" fill="#fff">W6</text>
+    <rect x="578" y="45" width="34" height="26" rx="3" fill="#c0392b"/><text x="595" y="62" fill="#fff">W8</text>
+    <rect x="614" y="45" width="34" height="26" rx="3" fill="#00897b"/><text x="631" y="62" fill="#fff">W10</text>
+    <rect x="650" y="45" width="34" height="26" rx="3" fill="#8d6e63"/><text x="667" y="62" fill="#fff">W12</text>
+    <rect x="686" y="45" width="34" height="26" rx="3" fill="#546e7a"/><text x="703" y="62" fill="#fff">W14</text>
+    <rect x="722" y="45" width="34" height="26" rx="3" fill="#ad1457"/><text x="739" y="62" fill="#fff">W16</text>
+    <rect x="758" y="45" width="34" height="26" rx="3" fill="#5d4037"/><text x="775" y="62" fill="#fff">W18</text>
+    <rect x="794" y="45" width="34" height="26" rx="3" fill="#78909c"/><text x="811" y="62" fill="#fff">W20</text>
+  </g>
+  <!-- W0 latency -->
+  <text x="20" y="112" font-size="11">W0 FMA #1</text>
+  <rect x="110" y="98" width="360" height="20" rx="3" fill="#dbeafe" stroke="#0a66c2"/>
+  <text x="290" y="112" text-anchor="middle" font-size="10.5">in the pipeline ≈ 20 clocks → its next FMA waits</text>
+  <text x="20" y="146" font-size="11">W4 load</text>
+  <rect x="182" y="132" width="658" height="20" rx="3" fill="#fde7c8" stroke="#d9822b"/>
+  <text x="510" y="146" text-anchor="middle" font-size="10.5">global-memory load ≈ 400–800 clocks → W4 sits out; others fill its slots</text>
+  <text x="20" y="180" font-size="11">core lanes</text>
+  <rect x="110" y="166" width="730" height="20" rx="3" fill="#bbf7d0" stroke="#2e8b57"/>
+  <text x="475" y="180" text-anchor="middle" font-size="10.5">busy every clock: there is always another ready warp</text>
+  <text x="430" y="250" text-anchor="middle" font-size="11.5" fill="#6e6e73">Scheduler 1 does the same with the odd-numbered warps on the other 16 lanes.</text>
+</svg>
+<figcaption>Figure 5 — Interleaving. W0's next FMA can issue only once its first result is ready, about 10 issue slots later; W4 waits hundreds of clocks for memory. Meanwhile the scheduler issues other ready warps, so the lanes never idle.</figcaption>
+</figure>
+
+<p><strong>How to read Figure 5.</strong> Each coloured square in the top row is one issue slot, and its label says which warp the scheduler chose. W0 issues at clock 0, then can't issue again until its result is ready around clock 20, so the scheduler fills the slots in between with W2, W4, W6 and so on. W4's memory load takes hundreds of clocks, so W4 disappears from the top row for a long time. The green bar shows the result: the cores never sit idle.</p>
+
+<p><strong>A quick comparison.</strong> One thread alone needs about 363 × 20 ≈ 7,300 clocks for its output, with the core idle 95% of the time. With 20 or more warps taking turns, the same core finishes a multiply-add every clock: over 7,000 FMAs in those same 7,300 clocks, instead of 363.</p>
+
+<h3>7.3 How many warps are enough? Little's law</h3>
+<p>To keep a pipeline full, you need <strong>independent work in flight = latency × throughput</strong>.</p>
+<ul>
+<li><strong>Arithmetic:</strong> each scheduler issues one warp instruction every 2 clocks. FMA latency is about 20 clocks, so it needs about 10 independent instructions in flight, i.e. about 10 ready warps per scheduler, or about <strong>20 warps per SM</strong>. NVIDIA's own guidance for this generation is about 22.</li>
+<li><strong>Memory:</strong> 192 GB/s × ~400 ns ≈ 77 KB must be in flight across the GPU, about 4.8 KB per SM, or about 1,200 outstanding 4-byte loads per SM. That needs most of the 1,536 resident threads to have a load outstanding, or each thread to issue several independent loads.</li>
+</ul>
+
+<h3>7.4 Two ways to have enough independent work</h3>
+<ol>
+<li><strong>Thread-level parallelism (TLP):</strong> many resident warps, each with one dependency chain. This is the slide 37 picture, with 48 warps per SM.</li>
+<li><strong>Instruction-level parallelism (ILP):</strong> fewer warps, but each thread works on several independent sums, so the scheduler can issue the next FMA of the same warp without waiting:</li>
+</ol>
+<pre><code><span class="c">// ILP: each thread computes 4 filters at the same position — 4 independent chains</span>
+float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+for (int i = 0; i &lt; 363; ++i) {
+    float p = pixel[i];                        <span class="c">// loaded once, reused 4 times from a register</span>
+    s0 = fmaf(p, w0[i], s0);
+    s1 = fmaf(p, w1[i], s1);                   <span class="c">// doesn't depend on s0: can issue right away</span>
+    s2 = fmaf(p, w2[i], s2);
+    s3 = fmaf(p, w3[i], s3);
+}</code></pre>
+<p>This is what real kernels such as cuda-convnet2, used to train AlexNet, do. Each thread computes several images × filters, which both hides latency and reuses each loaded value from a register several times. The cost is more registers per thread, and therefore fewer resident warps.</p>
+
+<div class="remember">Latency is not avoided, it is hidden. The scheduler switches warps every instruction at no cost, so the GPU needs many ready warps, or several independent calculations per thread, to keep its cores busy.</div>
+
+<!-- ============================================================ -->
+<h2>8. Occupancy: what limits the number of warps</h2>
+
+<div class="plain">A classroom can host at most 1,536 workers, 32,768 notepad pages (registers), 48 KB of whiteboard (shared memory) and 8 teams. A team of 256 that wants 21 pages each and 7.8 KB of whiteboard fits 6 times. A team that wants 32 pages each would run out of notepads after 4 teams, leaving seats empty, and with fewer pans on the stove, the cook waits more often.</div>
+<p><strong>Occupancy</strong> is the number of resident warps divided by the maximum, 48 on Fermi. An SM can only hold as many blocks as its <em>scarcest</em> resource allows.</p>
+
+<figure>
+<svg viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="22" font-size="13" font-weight="600">One SM running the tiled Conv1 kernel: 6 blocks of 256 threads</text>
+  <g font-size="11.5">
+    <text x="20" y="57">Threads</text>
+    <text x="20" y="95">Registers</text>
+    <text x="20" y="133">Shared memory</text>
+    <text x="20" y="171">Block slots</text>
+  </g>
+  <!-- bars: full width 540 at x=150 -->
+  <g stroke="#86868b" fill="#f5f5f7">
+    <rect x="150" y="42" width="540" height="22" rx="3"/><rect x="150" y="80" width="540" height="22" rx="3"/>
+    <rect x="150" y="118" width="540" height="22" rx="3"/><rect x="150" y="156" width="540" height="22" rx="3"/>
+  </g>
+  <g>
+    <rect x="150" y="42" width="540" height="22" rx="3" fill="#6f42c1" opacity="0.8"/>
+    <rect x="150" y="80" width="532" height="22" rx="3" fill="#d9822b" opacity="0.85"/>
+    <rect x="150" y="118" width="529" height="22" rx="3" fill="#00897b" opacity="0.85"/>
+    <rect x="150" y="156" width="405" height="22" rx="3" fill="#0a66c2" opacity="0.8"/>
+  </g>
+  <g font-size="11" fill="#fff" font-weight="600">
+    <text x="160" y="57">1,536 / 1,536 (6 × 256)</text>
+    <text x="160" y="95">32,256 / 32,768 (6 × 256 × 21)</text>
+    <text x="160" y="133">47.0 KB / 48 KB (6 × 7.8 KB)</text>
+    <text x="160" y="171">6 / 8</text>
+  </g>
+  <g font-size="11" fill="#6e6e73">
+    <text x="700" y="57">100%</text><text x="700" y="95">98% if ≤ 21 regs</text><text x="700" y="133">98%</text><text x="700" y="171">75%</text>
+  </g>
+  <text x="430" y="205" text-anchor="middle" font-size="11.5" fill="#6e6e73">With 32 registers per thread instead of 21, only 4 blocks fit: 32 warps, 67% occupancy.</text>
+</svg>
+<figcaption>Figure 6 — The four limits on residency. Threads, registers and shared memory are all close to full at 6 blocks. Any one of them growing reduces the number of blocks per SM.</figcaption>
+</figure>
+
+<ul>
+<li><strong>Registers:</strong> 32,768 per SM ÷ 1,536 threads ≈ 21 per thread for full occupancy. The compiler reports usage with <code>nvcc -Xptxas -v</code>; <code>__launch_bounds__(256, 6)</code> asks it to stay within budget, spilling to slower local memory if necessary.</li>
+<li><strong>Shared memory:</strong> 48 KB ÷ 6 blocks = 8 KB per block. A bigger tile means fewer blocks.</li>
+<li><strong>Threads and blocks:</strong> at most 1,536 threads and 8 blocks per SM. Blocks of 64 threads could reach only 8 × 64 = 512 threads, a third of the maximum.</li>
+</ul>
+<div class="note">High occupancy is a means, not the goal. A kernel with 50% occupancy but 4-way ILP and better register reuse, like cuda-convnet2, is often faster than a 100%-occupancy kernel. What matters is enough independent work in flight (section 7.3) and enough reuse to avoid starving on memory (section 9).</div>
+
+<!-- ============================================================ -->
+<h2>9. Compute or memory bound? The roofline view</h2>
+
+<div class="plain">A factory has fast machines but trucks bring raw material from the warehouse. If each kilogram of material keeps the machines busy for a long time (high reuse), the machines are the limit: you're <strong>compute bound</strong>. If each kilogram is processed in an instant (low reuse), the machines wait for trucks: you're <strong>memory bound</strong>, and buying faster machines won't help.</div>
+<p>A kernel's speed is limited either by arithmetic (1.58 TFLOPS) or by memory bandwidth (192 GB/s). The deciding quantity is <strong>arithmetic intensity</strong>, the FLOPs done per byte moved from DRAM. The GTX 580's balance point is 1,580 ÷ 192 ≈ <strong>8.2 FLOPs per byte</strong>. Below it, memory limits the speed; above it, arithmetic does.</p>
+
+<figure>
+<svg viewBox="0 0 640 340" xmlns="http://www.w3.org/2000/svg">
+  <!-- axes -->
+  <line x1="80" y1="290" x2="570" y2="290" stroke="#1d1d1f"/>
+  <line x1="80" y1="290" x2="80" y2="25" stroke="#1d1d1f"/>
+  <g font-size="10.5" fill="#6e6e73" text-anchor="middle">
+    <text x="80" y="306">0.1</text><text x="240" y="306">1</text><text x="400" y="306">10</text><text x="560" y="306">100</text>
+  </g>
+  <text x="325" y="328" text-anchor="middle" font-size="11.5">Arithmetic intensity (FLOPs per DRAM byte, log scale)</text>
+  <g font-size="10.5" fill="#6e6e73" text-anchor="end">
+    <text x="74" y="294">10</text><text x="74" y="181">100</text><text x="74" y="68">1,000</text>
+  </g>
+  <text x="22" y="160" font-size="11.5" transform="rotate(-90 22 160)" text-anchor="middle">GFLOPS (log)</text>
+  <g stroke="#e5e5ea"><line x1="240" y1="290" x2="240" y2="25"/><line x1="400" y1="290" x2="400" y2="25"/><line x1="560" y1="290" x2="560" y2="25"/><line x1="80" y1="177" x2="570" y2="177"/><line x1="80" y1="64" x2="570" y2="64"/></g>
+  <!-- roofs -->
+  <polyline points="80,258 386,41.5 570,41.5" fill="none" stroke="#c0392b" stroke-width="3"/>
+  <text x="112" y="196" font-size="11" fill="#c0392b" transform="rotate(-35 112 196)">memory roof: 192 GB/s × intensity</text>
+  <text x="470" y="34" font-size="11" fill="#c0392b" text-anchor="middle">compute roof 1,580 GFLOPS</text>
+  <line x1="386" y1="41.5" x2="386" y2="290" stroke="#c0392b" stroke-dasharray="4 3" opacity="0.5"/>
+  <text x="390" y="282" font-size="10" fill="#c0392b">8.2</text>
+  <!-- points -->
+  <g>
+    <circle cx="144" cy="213" r="6" fill="#6f42c1"/>
+    <text x="152" y="232" font-size="10.5">Conv1 naive, every load</text>
+    <text x="152" y="245" font-size="10.5">from DRAM (0.25)</text>
+    <circle cx="192" cy="179" r="6" fill="#d9822b"/>
+    <text x="200" y="200" font-size="10.5">FC7, batch 1 (0.5)</text>
+    <circle cx="380" cy="46" r="6" fill="#0a66c2"/>
+    <text x="395" y="74" font-size="10.5">Conv1 tiled (≈7.5)</text>
+    <circle cx="529" cy="41.5" r="6" fill="#2e8b57"/>
+    <text x="470" y="112" font-size="10.5">FC7, batch 128 (64)</text>
+    <line x1="529" y1="48" x2="510" y2="102" stroke="#2e8b57"/>
+    <circle cx="551" cy="41.5" r="6" fill="#1d1d1f"/>
+    <text x="470" y="140" font-size="10.5">Conv1 ideal reuse (≈88)</text>
+    <line x1="551" y1="48" x2="545" y2="130" stroke="#1d1d1f"/>
+  </g>
+</svg>
+<figcaption>How to read it: both axes are logarithmic, so each grid line is 10× the previous one. A kernel can never be above the red line. On the sloped part it is limited by memory; on the flat part, by arithmetic. Moving right means more reuse per byte.<br>Figure 7 — Roofline for one GTX 580. Points show the best speed each version could reach: the lower of the two roofs at its intensity. Values in brackets are FLOPs per byte, from the estimates in the table below.</figcaption>
+</figure>
+
+<table>
+<tr><th>Case</th><th class="num">FLOPs</th><th class="num">DRAM bytes</th><th class="num">Intensity</th><th>Verdict</th></tr>
+<tr><td>Conv1, ideal reuse (each value read/written once)</td><td class="num">13.5 G</td><td class="num">≈ 153 MB</td><td class="num">≈ 88</td><td>compute bound: ≈ 8.5 ms</td></tr>
+<tr><td>Conv1 tiled kernel (section 6)</td><td class="num">13.5 G</td><td class="num">≈ 1.8 GB</td><td class="num">≈ 7.5</td><td>near the balance point</td></tr>
+<tr><td>Conv1 naive, if every load hit DRAM</td><td class="num">13.5 G</td><td class="num">≈ 54 GB</td><td class="num">≈ 0.25</td><td>memory bound: ≈ 280 ms</td></tr>
+<tr><td>FC7 on one GPU, 1 image (2,048 × 4,096 weights)</td><td class="num">16.8 M</td><td class="num">≈ 33.5 MB</td><td class="num">0.5</td><td>memory bound: ≈ 175 µs, cores ~6% busy</td></tr>
+<tr><td>FC7 on one GPU, batch of 128</td><td class="num">2.15 G</td><td class="num">≈ 33.5 MB</td><td class="num">≈ 64</td><td>compute bound: ≈ 1.4 ms</td></tr>
+</table>
+
+<p>Two lessons:</p>
+<ul>
+<li><strong>Convolution has huge natural reuse</strong>: each weight is used at 3,025 positions × 128 images, and each pixel by up to ~8 windows × 48 filters. The kernel's job is to capture that reuse in registers and shared memory.</li>
+<li><strong>Fully connected layers have none per image</strong>: each weight is used once. Only batching creates reuse, because the same weight then serves 128 images. That's why training uses batches, and why single-request inference on large models is memory bound.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2>10. Other things worth knowing</h2>
+
+<h3>10.1 Warp divergence</h3>
+<p>All 32 threads of a warp share one program counter. If they take different branches of an <code>if</code>, the warp runs both paths one after the other, with the non-participating threads masked off. Conv1 has almost no divergence: every thread runs the same 363-step loop. The only exception is the edge check, which happens once at the end.</p>
+<pre><code>if (threadIdx.x % 2 == 0) a();   <span class="c">// lanes 0,2,4… run a() while odd lanes idle</span>
+else                     b();   <span class="c">// then odd lanes run b() while even lanes idle → half speed</span></code></pre>
+
+<h3>10.2 Memory coalescing</h3>
+<p>When the 32 threads of a warp load consecutive 4-byte words, the hardware combines them into one 128-byte transaction. Scattered or strided addresses need several transactions for the same useful data. In the naive kernel, neighbouring threads read pixels 4 floats apart, so each warp load uses only 25% of the bytes fetched. The tiled kernel instead loads the patch with consecutive threads reading consecutive pixels, which is fully coalesced, and does the strided reads from shared memory, where they are cheap.</p>
+
+<h3>10.3 Shared-memory banks</h3>
+<p>Fermi's shared memory is split into 32 banks. If several threads of a warp read different addresses in the same bank, the reads are serialised. Strided access patterns, like <code>patch[ty*4 + fy][tx*4 + fx]</code>, can cause such conflicts; real kernels pad arrays or rearrange data to avoid them.</p>
+
+<h3>10.4 Host and device</h3>
+<ul>
+<li>The CPU launches kernels <strong>asynchronously</strong>: it queues the work and continues. Kernels in one stream run in order.</li>
+<li>Data crosses PCIe at about 8 GB/s, 24 times slower than the GPU's own memory. AlexNet keeps weights and activations on the GPU and only streams in each new batch of images.</li>
+</ul>
+
+<h3>10.5 Two GPUs</h3>
+<p>AlexNet splits each layer's filters between two GPUs: 48 each in Conv1. Each GPU runs its own grid independently, and the GPUs exchange activations only at certain layers. It's the same principle one level up: split the work where the pieces are independent, and communicate as rarely as possible, because the link between GPUs is much slower than memory on the GPU.</p>
+
+<h3>10.6 Tail effects</h3>
+<p>Work runs in waves of resident blocks. If the last wave is only partly full, some SMs sit idle at the end. Conv1 has ~756 waves, so the tail is negligible. A small grid, for example 120 blocks on 96 slots, would lose almost half of its second wave.</p>
+
+<h3>10.7 What changed on later GPUs</h3>
+<p>The model above is still how CUDA works today. Modern GPUs add: 4 schedulers per SM, more resident warps, larger register files and shared memory, Tensor Cores that perform small matrix multiply-adds per warp instruction, cluster-level shared memory and barriers across groups of blocks, and much higher bandwidth (HBM). The hierarchy of grid → block → warp → thread is unchanged.</p>
+
+<!-- ============================================================ -->
+<h2>11. Common misconceptions</h2>
+<table>
+<tr><th>Misconception</th><th>Reality</th></tr>
+<tr><td>"A CUDA core is like a CPU core."</td><td>No. A CUDA core is one arithmetic lane. It has no instruction fetch of its own; it follows its warp scheduler. An SM is closer to a CPU core.</td></tr>
+<tr><td>"18.6 million threads for 512 cores is wasteful."</td><td>It's essential. The extra threads are what the scheduler switches between to hide latency, and creating them costs almost nothing.</td></tr>
+<tr><td>"All 18.6 million threads run at the same time."</td><td>About 24,576 are on the chip at once, and 512 FMAs execute per clock. The rest wait in line as blocks.</td></tr>
+<tr><td>"A warp and a block are the same thing."</td><td>A warp is always 32 threads, chosen by the hardware. A block is 1–1,024 threads, chosen by the programmer, and contains one or more warps.</td></tr>
+<tr><td>"48 KB of shared memory ÷ 48 warps = 1 KB per warp."</td><td>Shared memory belongs to blocks, not warps. Each warp's private data is in the 128 KB register file.</td></tr>
+<tr><td>"<code>__syncthreads()</code> synchronises the whole GPU."</td><td>Only the threads of one block. The whole GPU is only synchronised at the end of a kernel.</td></tr>
+<tr><td>"A thread can compute its 363 multiply-adds in parallel."</td><td>No: each step needs the previous sum. The parallelism is across threads.</td></tr>
+<tr><td>"More occupancy is always faster."</td><td>Not always. Fewer warps with more independent work each, and better data reuse, often wins.</td></tr>
+<tr><td>"The GPU is fast because each core is fast."</td><td>Each core is relatively slow. The GPU is fast because there are many of them and they are almost never idle.</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2>12. Check your understanding</h2>
+<ol>
+<li>A block has 256 threads. How many warps is that, and which warp is thread 100 in?</li>
+<li>With 256 threads per block, which block, thread and warp lane handles global thread number 1,000?</li>
+<li>Why can't a single thread run its 363 multiply-adds in parallel?</li>
+<li>In the tiled kernel, what could go wrong if you deleted the first <code>__syncthreads()</code>?</li>
+<li>Why can't block 5 simply wait for block 70,000 to finish?</li>
+<li>If each thread used 32 registers, how many blocks of 256 threads would fit on one SM? How many warps is that?</li>
+<li>Why is FC7 slow for a single image but fast for a batch of 128?</li>
+<li>You move the same program to a GPU with 32 SMs instead of 16. What code do you need to change?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>256 ÷ 32 = <strong>8 warps</strong>. Thread 100 is in warp 100 ÷ 32 = 3 (lane 4).</li>
+<li>1,000 ÷ 256 = 3.9 → <strong>block 3</strong>; 1,000 − 768 = <strong>thread 232</strong>; 232 ÷ 32 = 7.25 → <strong>warp 7, lane 8</strong>.</li>
+<li>Each step adds to the running sum produced by the previous step, so step <em>i</em> must wait for step <em>i</em> − 1. The 363 steps form a chain.</li>
+<li>A fast warp could start computing while slower warps are still copying their pixels, and read stale or garbage values. The result would be wrong, and different on every run: a race condition.</li>
+<li>Only about 96 blocks run at once. Block 70,000 may not have started yet, and it can only start when a running block, such as block 5, finishes. Block 5 would wait forever: a deadlock.</li>
+<li>32,768 ÷ (32 × 256) = <strong>4 blocks</strong>, i.e. 32 warps, 67% occupancy.</li>
+<li>For one image, each FC7 weight is read from memory and used once: 2 FLOPs per 4 bytes, so the cores wait for memory. With 128 images, each weight is read once and used 128 times, so arithmetic becomes the limit.</li>
+<li><strong>None.</strong> Blocks are independent, so the hardware simply runs about twice as many at once. That is the scalability the block model was designed for.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2>13. Key takeaways</h2>
+<ol>
+<li><strong>Express all the independence you have.</strong> 18.6 million independent outputs for 512 cores is not wasteful: it's what lets the hardware hide latency.</li>
+<li><strong>Each level of the hierarchy matches a level of the hardware.</strong> Threads → lanes, warps → schedulers, blocks → SMs, grid → GPU.</li>
+<li><strong>Serial inside a thread, parallel across threads.</strong> Each output's 363 FMAs are a dependency chain; parallelism comes from running many chains together.</li>
+<li><strong>Cooperate only where it's cheap.</strong> Threads in a block share fast memory and a barrier; blocks share nothing but global memory and are synchronised by kernel boundaries.</li>
+<li><strong><code>__syncthreads()</code> prevents races</strong> when threads read data written by others. All threads of the block must reach it.</li>
+<li><strong>Latency is hidden, not avoided.</strong> The scheduler switches warps every instruction at zero cost. You need roughly latency × throughput independent instructions in flight, from many warps, ILP, or both.</li>
+<li><strong>Occupancy is limited by the scarcest resource</strong>: registers, shared memory, threads or block slots.</li>
+<li><strong>Reuse decides speed.</strong> Arithmetic is cheap and bandwidth is scarce. Tiling into shared memory and registers, and batching, are what turn a memory-bound kernel into a compute-bound one.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2>14. Appendix</h2>
+
+<h3>14.1 GTX 580 numbers used in this paper</h3>
+<table>
+<tr><th>Item</th><th class="num">Value</th></tr>
+<tr><td>Architecture / compute capability</td><td class="num">Fermi GF110 / 2.0</td></tr>
+<tr><td>SMs × cores</td><td class="num">16 × 32 = 512</td></tr>
+<tr><td>Shader clock</td><td class="num">1.544 GHz</td></tr>
+<tr><td>Peak FP32</td><td class="num">≈ 1.58 TFLOPS</td></tr>
+<tr><td>Memory bandwidth</td><td class="num">≈ 192 GB/s</td></tr>
+<tr><td>L2 cache</td><td class="num">768 KB</td></tr>
+<tr><td>Per SM: warp schedulers / LD/ST / SFU</td><td class="num">2 / 16 / 4</td></tr>
+<tr><td>Per SM: registers</td><td class="num">32,768 × 32-bit (128 KB)</td></tr>
+<tr><td>Per SM: shared memory + L1</td><td class="num">64 KB (48/16 or 16/48)</td></tr>
+<tr><td>Per SM: max threads / warps / blocks</td><td class="num">1,536 / 48 / 8</td></tr>
+<tr><td>Per block: max threads</td><td class="num">1,024</td></tr>
+<tr><td>Per thread: max registers</td><td class="num">63</td></tr>
+</table>
+
+<h3>14.2 Glossary</h3>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Kernel</td><td>A function that runs on the GPU, launched with a grid of blocks.</td></tr>
+<tr><td>Convolution</td><td>Sliding a small grid of weights (a filter) over an image and computing a weighted sum at each position.</td></tr>
+<tr><td>Clock (cycle)</td><td>One tick of the chip's beat; 0.65 ns at 1.544 GHz.</td></tr>
+<tr><td>Register</td><td>The fastest storage, private to one thread.</td></tr>
+<tr><td>Shared memory</td><td>Fast on-chip memory shared by the threads of one block.</td></tr>
+<tr><td>Global memory (DRAM)</td><td>The GPU's large but slow main memory, visible to all threads.</td></tr>
+<tr><td>Warp scheduler</td><td>The hardware that picks a ready warp and issues its next instruction.</td></tr>
+<tr><td>Resident</td><td>Loaded on an SM with its registers allocated, ready to run.</td></tr>
+<tr><td>Deadlock</td><td>Two parties each waiting for the other, forever.</td></tr>
+<tr><td>Grid</td><td>All the blocks of one kernel launch.</td></tr>
+<tr><td>Block</td><td>A group of threads that runs on one SM, shares shared memory and can use <code>__syncthreads()</code>.</td></tr>
+<tr><td>Warp</td><td>32 threads that issue together, one instruction at a time (SIMT).</td></tr>
+<tr><td>Thread</td><td>One instance of the kernel code, with its own registers.</td></tr>
+<tr><td>SM</td><td>Streaming multiprocessor: a GPU "core cluster" with schedulers, lanes, registers and shared memory.</td></tr>
+<tr><td>FMA</td><td>Fused multiply-add, <code>a × b + c</code> in one instruction with one rounding. Counts as 2 FLOPs.</td></tr>
+<tr><td>Latency / throughput</td><td>Time for one result / how often a new operation can start.</td></tr>
+<tr><td>Occupancy</td><td>Resident warps ÷ maximum resident warps.</td></tr>
+<tr><td>Barrier</td><td>A point all participating threads must reach before any continues.</td></tr>
+<tr><td>Race condition</td><td>A bug where the result depends on the timing of threads.</td></tr>
+<tr><td>Coalescing</td><td>Combining a warp's memory accesses into few wide transactions.</td></tr>
+<tr><td>Arithmetic intensity</td><td>FLOPs per byte moved from memory.</td></tr>
+</table>
+
+<h3>14.3 Simplifications</h3>
+<ul>
+<li>The 227 × 227 input is the common implementation; the AlexNet paper states 224 × 224, which doesn't give a whole number of positions.</li>
+<li>Latencies are approximate, from published microbenchmarks; NVIDIA doesn't document them precisely.</li>
+<li>Register counts per thread depend on the compiler; the 21-register budget is the requirement for full occupancy, not a measured value for these kernels.</li>
+<li>The kernels are for teaching. They ignore bias, ReLU, bank-conflict padding and other optimisations used in cuda-convnet2.</li>
+<li>DRAM traffic estimates ignore caches, so the naive-kernel figure is an upper bound.</li>
+</ul>
+
+</body>
+</html>
